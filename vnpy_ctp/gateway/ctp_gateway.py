@@ -454,6 +454,8 @@ class CtpTdApi(TdApi):
         self.sessionid: int = 0
         self.order_data: list[dict] = []
         self.trade_data: list[dict] = []
+        self.position_reqid: int = 0
+        self.position_query_finished: bool = False
         self.positions: dict[str, PositionData] = {}
         self.sysid_orderid_map: dict[str, str] = {}
 
@@ -472,6 +474,10 @@ class CtpTdApi(TdApi):
     def onFrontDisconnected(self, reason: int) -> None:
         """服务器连接断开回报"""
         self.login_status = False
+        # 断线前已发出但还没有收到首包的持仓查询也要作废
+        self.position_reqid = max(self.position_reqid, self.reqid)
+        self.position_query_finished = True
+        self.positions.clear()
         self.gateway.write_log(f"交易服务器连接断开，原因{reason}")
 
     def onRspAuthenticate(self, data: dict, error: dict, reqid: int, last: bool) -> None:
@@ -551,54 +557,67 @@ class CtpTdApi(TdApi):
 
     def onRspQryInvestorPosition(self, data: dict, error: dict, reqid: int, last: bool) -> None:
         """持仓查询回报"""
-        if not data:
+        # 请求编号由各类交易请求共用，只按持仓回报切换批次
+        if reqid < self.position_reqid or (reqid == self.position_reqid and self.position_query_finished):
             return
 
-        # 必须已经收到了合约信息后才能处理
-        symbol: str = data["InstrumentID"]
-        contract: ContractData | None = symbol_contract_map.get(symbol, None)
+        if reqid > self.position_reqid:
+            self.positions.clear()
+            self.position_reqid = reqid
 
-        if contract:
-            # 获取之前缓存的持仓数据缓存
-            key: str = f"{data['InstrumentID'], data['PosiDirection']}"
-            position: PositionData | None = self.positions.get(key, None)
-            if not position:
-                position = PositionData(
-                    symbol=data["InstrumentID"],
-                    exchange=contract.exchange,
-                    direction=DIRECTION_CTP2VT[data["PosiDirection"]],
-                    gateway_name=self.gateway_name
-                )
-                self.positions[key] = position
+        if error.get("ErrorID"):
+            self.position_query_finished = True
+            self.positions.clear()
+            self.gateway.write_error("持仓查询失败", error)
+            return
 
-            # 对于上期所昨仓需要特殊处理
-            if position.exchange in {Exchange.SHFE, Exchange.INE}:
-                if data["YdPosition"] and not data["TodayPosition"]:
-                    position.yd_volume = data["Position"]
-            # 对于其他交易所昨仓的计算
-            else:
-                position.yd_volume = data["Position"] - data["TodayPosition"]
+        self.position_query_finished = last
+        if data:
+            # 必须已经收到了合约信息后才能处理
+            symbol: str = data["InstrumentID"]
+            contract: ContractData | None = symbol_contract_map.get(symbol, None)
 
-            # 获取合约的乘数信息
-            size: float = contract.size
+            if contract:
+                # 获取之前缓存的持仓数据缓存
+                key: str = f"{data['InstrumentID'], data['PosiDirection']}"
+                position: PositionData | None = self.positions.get(key, None)
+                if not position:
+                    position = PositionData(
+                        symbol=data["InstrumentID"],
+                        exchange=contract.exchange,
+                        direction=DIRECTION_CTP2VT[data["PosiDirection"]],
+                        gateway_name=self.gateway_name
+                    )
+                    self.positions[key] = position
 
-            # 计算之前已有仓位的持仓总成本
-            cost: float = position.price * position.volume * size
+                # 对于上期所昨仓需要特殊处理
+                if position.exchange in {Exchange.SHFE, Exchange.INE}:
+                    if data["YdPosition"] and not data["TodayPosition"]:
+                        position.yd_volume = data["Position"]
+                # 对于其他交易所昨仓的计算
+                else:
+                    position.yd_volume = data["Position"] - data["TodayPosition"]
 
-            # 累加更新持仓数量和盈亏
-            position.volume += data["Position"]
-            position.pnl += data["PositionProfit"]
+                # 获取合约的乘数信息
+                size: float = contract.size
 
-            # 计算更新后的持仓总成本和均价
-            if position.volume and size:
-                cost += data["PositionCost"]
-                position.price = cost / (position.volume * size)
+                # 计算之前已有仓位的持仓总成本
+                cost: float = position.price * position.volume * size
 
-            # 更新仓位冻结数量
-            if position.direction == Direction.LONG:
-                position.frozen += data["ShortFrozen"]
-            else:
-                position.frozen += data["LongFrozen"]
+                # 累加更新持仓数量和盈亏
+                position.volume += data["Position"]
+                position.pnl += data["PositionProfit"]
+
+                # 计算更新后的持仓总成本和均价
+                if position.volume and size:
+                    cost += data["PositionCost"]
+                    position.price = cost / (position.volume * size)
+
+                # 更新仓位冻结数量
+                if position.direction == Direction.LONG:
+                    position.frozen += data["ShortFrozen"]
+                else:
+                    position.frozen += data["LongFrozen"]
 
         if last:
             for position in self.positions.values():

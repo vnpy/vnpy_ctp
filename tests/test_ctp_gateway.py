@@ -388,15 +388,86 @@ def test_shfe_today_position_does_not_set_yd(td_api: CtpTdApi, sink: Sink) -> No
     assert sink.positions[0].volume == 2
 
 
-def test_empty_position_tail_returns_without_flush(td_api: CtpTdApi, sink: Sink) -> None:
+def test_empty_position_tail_flushes_cached_positions(td_api: CtpTdApi, sink: Sink) -> None:
     add_contract()
     td_api.onRspQryInvestorPosition(position_data(), {}, 1, False)
     assert sink.positions == []
 
     td_api.onRspQryInvestorPosition({}, {}, 1, True)
 
+    assert len(sink.positions) == 1
+    assert sink.positions[0].volume == 2
+    assert td_api.positions == {}
+
+
+def test_empty_position_alone_pushes_nothing(td_api: CtpTdApi, sink: Sink) -> None:
+    td_api.onRspQryInvestorPosition({}, {}, 1, True)
+
     assert sink.positions == []
-    assert len(td_api.positions) == 1
+    assert td_api.positions == {}
+
+
+def test_position_rows_survive_interleaved_account_query(td_api: CtpTdApi, sink: Sink) -> None:
+    add_contract()
+    td_api.query_position()
+    reqid: int = td_api.reqid
+    td_api.onRspQryInvestorPosition(position_data(), {}, reqid, False)
+    td_api.query_account()
+    td_api.onRspQryInvestorPosition({}, {}, reqid, False)
+    assert sink.positions == []
+
+    td_api.onRspQryInvestorPosition(position_data(TodayPosition=2), {"ErrorID": 0}, reqid, True)
+
+    assert len(sink.positions) == 1
+    assert sink.positions[0].volume == 4
+    assert sink.positions[0].yd_volume == 2
+    assert sink.positions[0].pnl == 25
+    assert sink.positions[0].frozen == 2
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_position_error_discards_entire_query(td_api: CtpTdApi, sink: Sink, last: bool) -> None:
+    add_contract()
+    td_api.onRspQryInvestorPosition(position_data(), {}, 1, False)
+    error: dict[str, int | str] = {"ErrorID": 99, "ErrorMsg": "failed"}
+    td_api.onRspQryInvestorPosition({}, error, 1, last)
+
+    assert sink.positions == []
+    assert td_api.positions == {}
+    assert "99" in sink.logs[0]
+
+    td_api.onRspQryInvestorPosition(position_data(), {}, 1, True)
+    td_api.onRspQryInvestorPosition(position_data(Position=3), {}, 2, True)
+    assert [position.volume for position in sink.positions] == [3]
+
+
+def test_new_position_query_supersedes_incomplete_query(td_api: CtpTdApi, sink: Sink) -> None:
+    add_contract()
+    td_api.onRspQryInvestorPosition(position_data(), {}, 1, False)
+    td_api.onRspQryInvestorPosition(position_data(Position=5), {}, 3, False)
+    td_api.onRspQryInvestorPosition({}, {}, 1, True)
+    assert sink.positions == []
+
+    td_api.onRspQryInvestorPosition({}, {}, 3, True)
+    td_api.onRspQryInvestorPosition(position_data(), {}, 1, True)
+    td_api.onRspQryInvestorPosition(position_data(), {}, 3, True)
+    assert [position.volume for position in sink.positions] == [5]
+    assert td_api.positions == {}
+
+
+def test_disconnect_discards_outstanding_position_queries(td_api: CtpTdApi, sink: Sink) -> None:
+    add_contract()
+    td_api.query_position()
+    td_api.onRspQryInvestorPosition(position_data(), {}, td_api.reqid, False)
+    td_api.query_position()
+    previous_reqid: int = td_api.reqid
+    td_api.onFrontDisconnected(1)
+    assert td_api.positions == {}
+
+    td_api.onRspQryInvestorPosition(position_data(), {}, previous_reqid, True)
+    td_api.query_position()
+    td_api.onRspQryInvestorPosition(position_data(Position=3), {}, td_api.reqid, True)
+    assert [position.volume for position in sink.positions] == [3]
 
 
 def test_depth_without_time_is_ignored(md_api: CtpMdApi, sink: Sink) -> None:
